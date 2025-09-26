@@ -37,8 +37,8 @@ sudo ./installer.py update --restart
 
 ## Where next?
 
-* **[Installation](./Installation)** – service, timer, logrotate, env file
+* **[Installation](https://github.com/deannreid/SUDOmatic5000/wiki/3.-Installation)** – service, timer, logrotate, env file
 * **[Configuration](./Configuration)** – tweakables (realm, mapping, sudo, Graph)
-* **[Entra Setup](./Entra-Setup)** – app registration & permissions
-* **[Troubleshooting](./Troubleshooting)** – Graph fail-open, UPN nulls, env not loaded
-* **[Requirements](./Requirements)** – platform & dependencies
+* **[Entra Setup](https://github.com/deannreid/SUDOmatic5000/wiki/2.-Entra-Setup)** – app registration & permissions
+* **[Troubleshooting](https://github.com/deannreid/SUDOmatic5000/wiki/4-Troubleshooting)** – Graph fail-open, UPN nulls, env not loaded
+* **[Requirements](https://github.com/deannreid/SUDOmatic5000/wiki/1-Requirements)** – platform & dependencies
