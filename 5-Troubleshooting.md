@@ -1,268 +1,330 @@
 # Troubleshooting
 
-Quick fixes for the most common Sudomatic 5000 issues. If you get stuck, run the script once in the foreground to see live messages:
+Quick fixes for the most common Entramox Reconciler issues.
+
+If something looks wrong, start by running the script once in the foreground using the same environment the service uses (systemd loads `/etc/entramoxreconciler.env` for you, your shell does not).
+
+## Run once in the foreground (recommended)
+
+Option A: source the env file explicitly (simple and reliable)
 
 ```bash
-sudo -E python3 /opt/sudomatic/sudomatic5000.py
+set -a
+source /etc/entramoxreconciler.env
+set +a
+sudo -E python3 /usr/local/sbin/entramoxreconciler.py
+````
+
+Option B: run under systemd with the env file (closest to the service)
+
+```bash
+sudo systemd-run --pty \
+  --property=EnvironmentFile=/etc/entramoxreconciler.env \
+  python3 /usr/local/sbin/entramoxreconciler.py
 ```
 
 Tail service logs:
 
 ```bash
-journalctl -u sudomatic.service -f
+journalctl -u entramoxreconciler.service -f
 ```
 
 ---
 
 ## Fast checklist
 
-* ✅ On a **Proxmox host** (or nested host) and `/usr/bin/pvesh` exists
-* ✅ Python **3.10+**
-* ✅ Script owned by **root:root** and `chmod 700`
-* ✅ `/etc/sudomatic.env` present, `chmod 600`, **EnvironmentFile** is set in the unit
-* ✅ Outbound HTTPS to `login.microsoftonline.com` and `graph.microsoft.com` (if using Graph)
-* ✅ Log: `/var/log/sudomatic5000/thelog.log` (rotated)
+* OK Running on a Proxmox host (or nested host) and `/usr/bin/pvesh` exists
+* OK Python 3.10+
+* OK Installed script owned by root:root and `chmod 700`
+* OK `/etc/entramoxreconciler.env` present, `chmod 600`, and referenced by the service unit
+* OK Outbound HTTPS to `login.microsoftonline.com` and `graph.microsoft.com` (if using Graph)
+* OK Log dir exists: `/var/log/entramoxreconciler` (and logrotate if configured)
+* OK Timer is enabled and firing
 
 ---
 
-## Common symptoms & fixes
+## Common symptoms and fixes
 
-### “Graph: creds missing” / token unavailable
+### "Graph: creds missing" / token unavailable
 
-**Cause:** Env vars not loaded by systemd or not set.
-**Fix:**
+Cause: Env vars not loaded by systemd or not set.
+
+Fix:
 
 ```bash
-systemctl show sudomatic.service -p EnvironmentFiles -p Environment
-# Should list /etc/sudomatic.env
-sudo systemctl daemon-reload && sudo systemctl restart sudomatic.service
+systemctl show entramoxreconciler.service -p EnvironmentFiles -p Environment
+# Should list /etc/entramoxreconciler.env
+sudo systemctl daemon-reload && sudo systemctl restart entramoxreconciler.service
 ```
 
-Ensure `/etc/sudomatic.env` contains:
+Ensure `/etc/entramoxreconciler.env` contains the required values for your selected auth mode.
 
-```
-ENTR_TENANT_ID=...
-ENTR_CLNT_ID=...
-ENTR_CLNT_SEC=...
-ENTR_SUPERUSR_ID=...
+If using application tokens (recommended for systemd service):
+
+```ini
+ENTR_TENANT_ID='...'
+ENTR_CLNT_ID='...'
+ENTR_CLNT_SEC_ENC='fernet:...'
+ENTR_CLNT_SEC=''   # should be blank
+AUTH_MODE='application'
 ```
 
-*Tip:* Use `sudo -E` when testing a user token: `export GRAPH_ACCESS_TOKEN=...; sudo -E python3 ...`
+If using access token mode (testing only):
+
+```ini
+GRAPH_ACCESS_TOKEN='eyJ...'
+AUTH_MODE='access'
+```
+
+Note: Entramox Reconciler encrypts the client secret at install time. Do not paste a cleartext secret into the env file unless you understand the tradeoff (you will bypass the "no cleartext secret at rest" protection).
 
 ---
 
-### Graph 403 / `Authorization_RequestDenied`
+### Graph 403 / Authorization_RequestDenied
 
-**Cause:** Missing **Application** permission or admin consent.
-**Fix:** In Entra **App registration → API permissions** (Application):
+Cause: Missing Application permission or admin consent.
+
+Fix: In Entra App registration -> API permissions (Application):
 
 * Add `GroupMember.Read.All` and `User.Read.All` (and `Member.Read.Hidden` if needed)
-* Click **Grant admin consent**.
-  Re-run. Script will **fail-open** (no user changes) until fixed.
+* Click Grant admin consent
+
+Re-run. If `GRAPH_FAIL_OPEN=true`, Entramox will fail-open and avoid risky lock/delete actions until fixed.
 
 ---
 
-### UPNs are `null` (members skipped)
+### UPNs are null (members skipped)
 
-**Cause:** App token lacks **User.Read.All (Application)**, or the group returns members without UPN.
-**Fix:** Add **User.Read.All (Application)** + consent.
-Also confirm your **domain allow-list**:
+Cause: App token lacks `User.Read.All` (Application), or the API returns non-user objects without UPN.
 
-```python
-ALLOWED_UPN_DOMAINS = {"yourdomain.com"}  # not {"",""}
+Fix:
+
+* Ensure `User.Read.All` (Application) is granted and admin consented
+* Ensure you are querying the user view (the script should request `microsoft.graph.user` and select `userPrincipalName`)
+
+Also confirm your domain allow-list is not filtering everything:
+
+```ini
+ALLOWED_UPN_DOMAINS='example.com sub.example.com'  # empty means allow all
 ```
 
-If the domain set is wrong, all UPNs will be filtered out.
+---
+
+### "Graph failed; no user changes this run (fail-open)"
+
+Cause: Graph network/HTTP error, permission issue, timeout, etc.
+
+Behaviour: With fail-open enabled, Entramox does not lock/delete users on that run and avoids making risky changes based on incomplete data.
+
+Fix: Resolve Graph permissions/connectivity and wait for the next timer run.
 
 ---
 
-### “Graph failed; no user changes this run (fail-open)”
+### "visudo validation failed" when granting sudo
 
-**Cause:** Any Graph network/HTTP error, or permission issue.
-**Behavior:** Sudomatic **does not** add/remove/lock in that run; it relies on Proxmox-only.
-**Fix:** Resolve Graph issue (permissions/connectivity). The next run will enforce.
+Cause: Generated sudoers snippet invalid or permissions are wrong.
 
----
-
-### “visudo validation failed” when granting sudo
-
-**Cause:** Generated sudoers snippet not valid or file permissions wrong.
-**Fix:**
+Fix:
 
 ```bash
-sudo visudo -cf /etc/sudoers.d/pve_realm-<user>.tmp   # validate
-sudo ls -l /etc/sudoers.d/ | grep pve_realm-
+sudo visudo -cf /etc/sudoers.d/<your-snippet-file>
+sudo ls -l /etc/sudoers.d/
 # Files must be mode 0440 and owned root:root
 ```
 
-Script writes atomically and won’t install a broken file—fix and re-run.
+Entramox should write atomically and refuse to install broken sudoers content.
 
 ---
 
 ### Sudo never granted (standard user only)
 
-**Cause:** Security gate: `fncScriptSecurityCheck()` missing/failed or script perms unsafe.
-**Fix:** Ensure the script exists with strict perms:
+Cause: GRANT_SUDO disabled, user not in allow-list, or security checks blocked changes.
 
-```bash
-sudo chown root:root /opt/sudomatic/sudomatic5000.py
-sudo chmod 700 /opt/sudomatic/sudomatic5000.py
+Fix:
+
+* Confirm config:
+
+```ini
+GRANT_SUDO='true'
+SUDO_NOPASSWD='false'
 ```
 
-Do **not** remove the security check; otherwise sudo is refused by design.
+* Check logs for a reason (allow-list mismatch, reserved user, security check refusal).
 
 ---
 
-### “Insecure permissions … chmod 700” / “Script must be owned by root”
+### "Insecure permissions" / "Script must be owned by root"
 
-**Cause:** Script not owned by root or has group/other access.
-**Fix:**
+Cause: Installed script or env file is not root-only.
+
+Fix:
 
 ```bash
-sudo chown root:root /opt/sudomatic/sudomatic5000.py
-sudo chmod 700 /opt/sudomatic/sudomatic5000.py
+sudo chown root:root /usr/local/sbin/entramoxreconciler.py
+sudo chmod 700 /usr/local/sbin/entramoxreconciler.py
+
+sudo chown root:root /etc/entramoxreconciler.env
+sudo chmod 600 /etc/entramoxreconciler.env
 ```
 
 ---
 
-### “binary not found: <key> -> None”
+### "binary not found: <key> -> None"
 
-**Cause:** Pinned binary map `BIN{}` missing an entry.
-**Fix:** Add the missing tool and correct path. For example, if groups are created:
+Cause: Pinned binary map is missing an entry or the path differs on your OS.
 
-```python
-BIN = {
-  "groupadd": "/usr/sbin/groupadd",
-  # …existing entries…
-}
-```
-
-Then call via `fncRun("groupadd", [name])`.
+Fix: Add the missing tool and correct path in the BIN map, then re-run.
 
 ---
 
 ### Realm users not detected / list empty
 
-**Cause:** Wrong `REALM` name or Proxmox has no enabled users for that realm.
-**Fix:**
+Cause: Wrong REALM name or Proxmox has no users for that realm.
+
+Fix:
 
 ```bash
-sudo /usr/bin/pvesh get /access/users --output-format json | jq '.[].userid' | grep '@SSOREALM'
+sudo /usr/bin/pvesh get /access/users --output-format json | jq '.[].userid' | grep '@YOURREALM'
 ```
 
-Update `REALM` to match exactly (case-sensitive), or enable users in Proxmox.
+Update `REALM` to match exactly (case-sensitive).
 
 ---
 
-### User constantly “re-added” or “re-sudoed”
+### Users constantly "re-added" or "re-sudoed"
 
-**Cause:** Old state or group mapping changed; or earlier versions re-logged idempotent actions.
-**Fix:** Current code is idempotent. Check logs for “already correct; no change”.
-To reset state (carefully):
+Cause: State mismatch, config churn, or older versions logging idempotent actions as changes.
+
+Fix:
+
+* Check state file (if used):
 
 ```bash
-sudo systemctl stop sudomatic.service
-sudo jq . /var/lib/sudomatic5000/pve_oidc_sync/state.json
-# Optionally move state file aside and re-run once
+sudo ls -la /var/lib/entramoxreconciler
+sudo jq . /var/lib/entramoxreconciler/state.json
 ```
+
+* Confirm the timer is not running overlapping executions.
 
 ---
 
 ### Users never delete after 24h
 
-**Cause:** Service not running periodically; system clock skew; state timestamp not advancing.
-**Fix:**
+Cause: Timer not running, clock skew, or state timestamps not advancing.
+
+Fix:
 
 ```bash
-systemctl status sudomatic.timer
-journalctl -u sudomatic.timer --since "2 hours ago"
-timedatectl            # ensure NTP is synced
+systemctl status entramoxreconciler.timer
+journalctl -u entramoxreconciler.timer --since "2 hours ago"
+timedatectl
 ```
-
-Check `disabled` timestamps in `state.json`. The run interval must continue during the grace window.
-
----
-
-### “Refusing to manage reserved username”
-
-**Cause:** UPN mapping collides with **RESERVED_USERS** (e.g., `useronly` mode → “daemon”).
-**Fix:** Switch mapping:
-
-```python
-USERNAME_MODE = "upn_concat"      # e.g., user_domain_com
-USERNAME_SEPARATOR = "_"
-```
-
-Or adjust your realm naming to avoid collisions.
 
 ---
 
 ### Lockfile busy / script runs overlapping
 
-**Cause:** Previous run still active or timer too aggressive.
-**Fix:** Ensure only one run at a time:
+Cause: Previous run still active or timer too aggressive.
+
+Fix:
 
 ```bash
-ps aux | grep sudomatic5000.py
-journalctl -u sudomatic.service -n 50 --no-pager
+ps aux | grep entramoxreconciler.py
+journalctl -u entramoxreconciler.service -n 80 --no-pager
 ```
-
-Timer default (~30 min) is safe; don’t reduce too far.
 
 ---
 
 ### Environment file ignored
 
-**Cause:** Unit not referencing `/etc/sudomatic.env` or bad file perms.
-**Fix:**
+Cause: Unit not referencing the env file or file permissions are unsafe.
+
+Fix:
 
 ```bash
-sudo systemctl edit sudomatic.service
-# Ensure:
-[Service]
-EnvironmentFile=/etc/sudomatic.env
+systemctl cat entramoxreconciler.service | sed -n '1,160p'
+# Ensure you see:
+# EnvironmentFile=-/etc/entramoxreconciler.env
 
-sudo chmod 600 /etc/sudomatic.env
-sudo chown root:root /etc/sudomatic.env
-sudo systemctl daemon-reload && sudo systemctl restart sudomatic.service
+sudo chmod 600 /etc/entramoxreconciler.env
+sudo chown root:root /etc/entramoxreconciler.env
+sudo systemctl daemon-reload && sudo systemctl restart entramoxreconciler.service
 ```
+
+---
+
+### Integrity checker blocks execution (checksum mismatch)
+
+Cause: The integrity checker detected script tampering or a stale expected hash after updates.
+
+Fix:
+
+* If you updated via installer/update, it should regenerate the checker automatically.
+* If you modified the installed script manually, the checker will refuse to run it.
+
+Correct path: pull latest from GitHub and run the installer update so hashes are recalculated.
+
+```bash
+cd /opt/entramox
+sudo git pull
+sudo ./installer.py update --restart
+```
+
+Do not disable integrity checks in production.
 
 ---
 
 ## Graph debugging tips
 
-* Verify **token type** (delegated vs application):
+Verify token type (application vs delegated) by inspecting JWT claims.
+
+Example (prints payload for ACCESS_TOKEN):
 
 ```bash
 python3 - <<'PY'
 import os, json, base64
-t=os.environ.get('ACCESS_TOKEN','').split('.')[1]+'=='
-print(json.dumps(json.loads(base64.urlsafe_b64decode(t)), indent=2))
+tok=os.environ.get("ACCESS_TOKEN","").split(".")
+if len(tok) < 2:
+    raise SystemExit("ACCESS_TOKEN not set or not JWT")
+p=tok[1] + "=="
+print(json.dumps(json.loads(base64.urlsafe_b64decode(p)), indent=2))
 PY
 ```
 
-Look for `roles` (Application) or `scp` (Delegated).
+Look for:
 
-* cURL like the script (strict UPN view):
+* `roles` = application token
+* `scp` = delegated token
+
+Query Graph similarly to the service (strict UPN view):
 
 ```bash
 curl -sS -H "Authorization: Bearer $ACCESS_TOKEN" -H "Accept: application/json" \
- "https://graph.microsoft.com/v1.0/groups/$ENTR_SUPERUSR_ID/members/microsoft.graph.user?\$select=id,displayName,userPrincipalName&\$top=999" \
+ "https://graph.microsoft.com/v1.0/groups/$ENTRA_ALLUSERS_GROUP_ID/members/microsoft.graph.user?\$select=id,displayName,userPrincipalName&\$top=999" \
  | jq -r '.value[] | select(.userPrincipalName!=null) | .userPrincipalName'
 ```
 
-* Hidden membership? Add `Member.Read.Hidden (Application)` and consent.
+Hidden membership: add `Member.Read.Hidden` (Application) and grant admin consent.
 
 ---
 
 ## Still stuck?
 
-* Check Proxmox users: `pvesh get /access/users --output-format json | jq '.[].userid'`
-* Confirm pinned binary paths exist (see `BIN` in your script).
-* Open an issue with:
+Gather:
 
-  * OS / Proxmox version
-  * A redacted snippet from `/var/log/sudomatic5000/thelog.log`
-  * Output of the quick checks above
+* OS and Proxmox version
+* A redacted log snippet from journald:
 
-Sudomatic will **fail-open** rather than make risky changes—once the root cause is fixed, the next run will reconcile normally.
+```bash
+journalctl -u entramoxreconciler.service -n 250 --no-pager
+```
+
+* Output of:
+
+```bash
+systemctl status entramoxreconciler.timer
+systemctl cat entramoxreconciler.service
+ls -l /etc/entramoxreconciler.env /usr/local/sbin/entramoxreconciler.py
+```
+
+Entramox Reconciler will fail-open rather than make risky changes. Once the root cause is fixed, the next run will reconcile normally.
